@@ -7,6 +7,13 @@ keep_vars = true
 binding = "KV"
 id = "7c0e976d4d114198b1cd2b795e45714e"
 
+# ...
+[vars]
+ADMIN = "5rTmdvmdBHhPLdpdNKhi"
+UUID = "7b847cb2-e31d-4416-b60a-b40910666281"
+# ...
+
+
 #[[kv_namespaces]]
 #binding = "KV"			#KV绑定名默认不可修改
 #id = ""				#KV数据库id
