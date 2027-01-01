@@ -1,0 +1,192 @@
+name: Worker 二次混淆与上游同步
+
+on:
+  schedule:
+    # 每小时检查两次，避开整点高峰
+    - cron: '17,47 * * * *'
+
+  workflow_dispatch:
+
+# 防止多个同步任务同时运行
+concurrency:
+  group: worker-obfuscation
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-obfuscate:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. 获取自己的 Fork 仓库
+      - name: Checkout Fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      # 2. 检查上游是否更新
+      - name: Check upstream updates
+        id: upstream
+        shell: bash
+        env:
+          UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO }}
+          UPSTREAM_BRANCH: ${{ vars.UPSTREAM_BRANCH }}
+          FORK_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$UPSTREAM_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "UPSTREAM_REPO 配置不正确"
+            exit 1
+          fi
+
+          UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-$FORK_BRANCH}"
+
+          git remote add upstream \
+            "https://github.com/${UPSTREAM_REPO}.git"
+
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+
+          MARKER=".github/obfuscation-upstream-sha"
+          LAST_SHA=""
+
+          if [[ -f "$MARKER" ]]; then
+            LAST_SHA=$(cat "$MARKER")
+          fi
+
+          echo "Upstream SHA: $UPSTREAM_SHA"
+          echo "Last processed SHA: $LAST_SHA"
+
+          if [[ "$UPSTREAM_SHA" == "$LAST_SHA" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "上游没有更新，无需混淆"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+            echo "branch=$FORK_BRANCH" >> "$GITHUB_OUTPUT"
+            echo "检测到上游更新"
+          fi
+
+      # 3. 将 Fork 工作分支重置到上游最新版本
+      - name: Sync upstream source
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git reset --hard "${{ steps.upstream.outputs.sha }}"
+
+      # 4. 配置 Node.js
+      - name: Setup Node.js
+        if: steps.upstream.outputs.changed == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 5. 安装混淆工具
+      - name: Install JavaScript Obfuscator
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          npm install --no-save --no-package-lock \
+            javascript-obfuscator@4.1.1
+
+      # 6. 对 _worker.js 进行二次混淆
+      - name: Obfuscate worker
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+
+          if [[ ! -s "_worker.js" ]]; then
+            echo "_worker.js 不存在或为空"
+            exit 1
+          fi
+
+          node <<'NODE'
+          const fs = require('fs');
+          const Obfuscator = require('javascript-obfuscator');
+
+          const input = fs.readFileSync('_worker.js', 'utf8');
+
+          const result = Obfuscator.obfuscate(input, {
+            target: 'browser-no-eval',
+
+            compact: true,
+
+            identifierNamesGenerator: 'hexadecimal',
+
+            renameGlobals: false,
+            renameProperties: false,
+
+            stringArray: true,
+            stringArrayEncoding: ['base64'],
+            stringArrayThreshold: 0.75,
+            stringArrayRotate: true,
+            stringArrayShuffle: true,
+
+            controlFlowFlattening: true,
+            controlFlowFlatteningThreshold: 0.15,
+
+            deadCodeInjection: false,
+            debugProtection: false,
+            selfDefending: false,
+
+            numbersToExpressions: true,
+            simplify: true,
+
+            sourceMap: false,
+
+            // 固定随机种子，保证同一输入生成稳定结果
+            seed: 20270101
+          });
+
+          const output = result.getObfuscatedCode();
+
+          if (!output || output.trim().length === 0) {
+            throw new Error('混淆结果为空');
+          }
+
+          fs.writeFileSync('_worker.js.tmp', output, 'utf8');
+
+          console.log('原始文件大小:', input.length);
+          console.log('混淆文件大小:', output.length);
+          NODE
+
+          # 检查生成文件语法
+          node --check --input-type=module < _worker.js.tmp
+
+          # 验证成功后再替换原文件
+          mv _worker.js.tmp _worker.js
+
+      # 7. 记录处理过的上游版本
+      - name: Save upstream version
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          mkdir -p .github
+          echo "${{ steps.upstream.outputs.sha }}" \
+            > .github/obfuscation-upstream-sha
+
+      # 8. 提交并推送
+      - name: Commit and push
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          BRANCH: ${{ steps.upstream.outputs.branch }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add _worker.js .github/obfuscation-upstream-sha
+
+          if git diff --cached --quiet; then
+            echo "没有需要提交的变更"
+            exit 0
+          fi
+
+          git commit -m "chore: sync upstream and re-obfuscate worker"
+
+          git push --force-with-lease origin "HEAD:${BRANCH}"
