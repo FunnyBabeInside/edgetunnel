@@ -3,15 +3,7 @@ main = "_worker.js"
 compatibility_date = "2025-11-04"
 keep_vars = true
 
-[[kv_namespaces]]
-binding = "KV"
-id = "7c0e976d4d114198b1cd2b795e45714e"
 
-# ...
-[vars]
-ADMIN = "5rTmdvmdBHhPLdpdNKhi"
-UUID = "7b847cb2-e31d-4416-b60a-b40910666281"
-# ...
 
 
 #[[kv_namespaces]]
